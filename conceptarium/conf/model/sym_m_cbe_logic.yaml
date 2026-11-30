@@ -1,0 +1,10 @@
+# Learned binary concept logic selects expert 0; its complement selects expert 1.
+defaults:
+  - sym_m_cbe_cbm
+  - _self_
+
+model_cls:
+  _target_: torch_concepts.nn.SymbolicMixtureOfConceptBottleneckExpertsLogic
+  n_experts: 2
+  n_logic_rules: 1
+  logic_strength: 4.0

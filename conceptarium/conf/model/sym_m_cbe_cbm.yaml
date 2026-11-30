@@ -1,0 +1,8 @@
+# Concept-only routing; reuse the experts, inference and stages of sym_m_cbe.
+defaults:
+  - sym_m_cbe
+  - _self_
+
+model_cls:
+  _target_: torch_concepts.nn.SymbolicMixtureOfConceptBottleneckExpertsCBM
+  selector_hidden_layers: 0  # linear, with weights readable by concept name

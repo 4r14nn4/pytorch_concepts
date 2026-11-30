@@ -1,0 +1,12 @@
+# Concept routing plus a separately inspectable residual from the latent.
+defaults:
+  - sym_m_cbe_cbm
+  - _self_
+
+model_cls:
+  _target_: torch_concepts.nn.SymbolicMixtureOfConceptBottleneckExpertsResidualCBM
+  residual_hidden_layers: 1
+  residual_weight: 1.0  # 0 disables the residual contribution
+
+# Define any residual penalty and its weight explicitly in the experiment's
+# training objective; this configuration describes only the architecture.

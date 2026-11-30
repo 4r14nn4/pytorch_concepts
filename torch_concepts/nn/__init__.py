@@ -83,6 +83,10 @@ from .modules.high.models.graph_cbm import GraphConceptBottleneckModel
 from .modules.high.models.c2bm import CausallyReliableConceptBottleneckModel
 from .modules.high.models.cmr import CMRTaskLoss, ConceptMemoryReasoner
 from .modules.high.models.sym_m_cbe import SymbolicMixtureOfConceptBottleneckExperts
+from .modules.high.models.sym_m_cbe_cem import SymbolicMixtureOfConceptBottleneckExpertsCEM
+from .modules.high.models.sym_m_cbe_cbm import SymbolicMixtureOfConceptBottleneckExpertsCBM
+from .modules.high.models.sym_m_cbe_cbm_residual import SymbolicMixtureOfConceptBottleneckExpertsResidualCBM
+from .modules.high.models.sym_m_cbe_logic import SymbolicMixtureOfConceptBottleneckExpertsLogic
 
 # Models (mid-level)
 from .modules.mid.factors.factor import ParametricFactor
@@ -223,6 +227,10 @@ __all__ = [
     "ConditionalVAE",
     "ConceptMemoryReasoner",
     "SymbolicMixtureOfConceptBottleneckExperts",
+    "SymbolicMixtureOfConceptBottleneckExpertsCEM",
+    "SymbolicMixtureOfConceptBottleneckExpertsCBM",
+    "SymbolicMixtureOfConceptBottleneckExpertsResidualCBM",
+    "SymbolicMixtureOfConceptBottleneckExpertsLogic",
     "GraphConceptBottleneckModel",
     "CausallyReliableConceptBottleneckModel",
     # Models (mid-level)

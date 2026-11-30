@@ -83,6 +83,12 @@ class SymbolicMixtureOfConceptBottleneckExperts(BipartiteModel):
             trainable: write ``1.0*c1``, not ``c1``.
         finetune_known_experts: Whether the constants of ``known_experts``
             are trained (from stage 1 on). ``False`` keeps them fixed.
+        expert_concept_names: Concepts passed to the experts. Defaults to all
+            intermediate concepts, in graph member order.
+        selector_concept_names: Concepts passed to a concept-based selector.
+            Defaults to all intermediate concepts. The original latent selector
+            does not read concepts; CEM embeddings and residual paths may still
+            carry information from the input.
         inference: Evaluation engine. Defaults to ``MAPForwardInference``
             (the most probable expert).
         train_inference: Training engine. Defaults to
@@ -136,6 +142,8 @@ class SymbolicMixtureOfConceptBottleneckExperts(BipartiteModel):
         mlp_epochs: Optional[int] = None,
         distill_kwargs: Optional[dict] = None,
         finetune_lr_factor: float = 5.0,
+        expert_concept_names: Optional[List[str]] = None,
+        selector_concept_names: Optional[List[str]] = None,
         **kwargs,
     ):
         super().__init__(
@@ -164,6 +172,8 @@ class SymbolicMixtureOfConceptBottleneckExperts(BipartiteModel):
         self.known_experts = {t: [list(exprs) for exprs in experts]
                               for t, experts in (known_experts or {}).items()}
         self.finetune_known_experts = finetune_known_experts
+        self.expert_concept_names = self._validate_concept_selection(expert_concept_names)
+        self.selector_concept_names = self._validate_concept_selection(selector_concept_names)
         self.pgm = self._build_model()
         # Keep the selector value the predictors received, for the entropy term.
         for mixture in self.experts().values():
@@ -199,6 +209,55 @@ class SymbolicMixtureOfConceptBottleneckExperts(BipartiteModel):
                              f"of '{task}'; the inputs are {names}.")
         return expert.requires_grad_(self.finetune_known_experts)
 
+    def _build_concept_block(self, latent_var):
+        """Return extra variables and the CPDs producing the shared concepts."""
+        encoders = ParametricCPD(
+            variable=self._concepts,
+            parents=[latent_var],
+            parametrization=[
+                self._flexible_parametrization(c, first=LazyConstructor(LinearEmbeddingToConcept))
+                for c in self._concepts
+            ],
+        )
+        return [], encoders
+
+    def _validate_concept_selection(self, names):
+        if names is None:
+            return None
+        names = [names] if isinstance(names, str) else list(names)
+        if not names or len(set(names)) != len(names):
+            raise ValueError("Concept selections must be nonempty and contain no duplicates.")
+        unknown = set(names) - set(self.intermediate_concept_names)
+        if unknown:
+            raise ValueError(f"Unknown intermediate concepts: {sorted(unknown)}.")
+        return names
+
+    def _select_concept_parents(self, names):
+        """Reuse whole plates when possible, otherwise their member handles."""
+        if names is None:
+            return list(self._concepts)
+        selected = set(names)
+        parents = []
+        for variable in self._concepts:
+            members = [m for m in variable.members if m in selected]
+            if len(members) == len(variable.members):
+                parents.append(variable)
+            else:
+                parents.extend(variable.member(m) for m in members)
+        return parents
+
+    def _build_selector_cpd(self, selector, latent_var):
+        """Parametrize the original latent-to-selector gate."""
+        selector_net = (
+            nn.Linear(self.latent_size, self.n_experts)
+            if self.selector_hidden_layers == 0
+            else MLP(self.latent_size, self.latent_size, self.n_experts,
+                     n_layers=self.selector_hidden_layers)
+        )
+        return ParametricCPD(
+            selector, parents=[latent_var], parametrization={"logits": selector_net}
+        )
+
     def _build_model(self) -> BayesianNetwork:
         input_var, latent_var, input_cpd, latent_cpd = self._input_latent_block()
 
@@ -206,6 +265,7 @@ class SymbolicMixtureOfConceptBottleneckExperts(BipartiteModel):
         self._concepts = self.build_concept_variables(
             self.intermediate_concept_names, plate_name="concepts"
         )
+        self._expert_concepts = self._select_concept_parents(self.expert_concept_names)
         self._tasks = self.build_concept_variables(self.task_names, plate_name="tasks")
 
         # NOTE: one expert index per sample; the engine samples it.
@@ -220,33 +280,15 @@ class SymbolicMixtureOfConceptBottleneckExperts(BipartiteModel):
 
         ## CPDs
 
-        # Concept encoder
-        encoders = ParametricCPD(
-            variable=self._concepts,
-            parents=[latent_var],
-            parametrization=[
-                self._flexible_parametrization(c, first=LazyConstructor(LinearEmbeddingToConcept))
-                for c in self._concepts
-            ],
-        )
-
-        # Selector
-        selector_net = (
-            nn.Linear(self.latent_size, self.n_experts)
-            if self.selector_hidden_layers == 0
-            else MLP(self.latent_size, self.latent_size, self.n_experts,
-                     n_layers=self.selector_hidden_layers)
-        )
-        selector_cpd = ParametricCPD(
-            selector, parents=[latent_var], parametrization={"logits": selector_net}
-        )
+        extra_variables, encoders = self._build_concept_block(latent_var)
+        selector_cpd = self._build_selector_cpd(selector, latent_var)
 
         # Predictor
         unknown = set(self.known_experts) - {t.name for t in self._tasks}
         if unknown:
             raise ValueError(f"known_experts for unknown task variables {sorted(unknown)}; "
                              f"they are {[t.name for t in self._tasks]}.")
-        n_in = sum(c.size for c in self._concepts)
+        n_in = sum(c.size for c in self._expert_concepts)
         predictors = []
         for t in self._tasks:
             param = "value" if t.distribution is Delta else self.param_for_discrete_var
@@ -262,12 +304,12 @@ class SymbolicMixtureOfConceptBottleneckExperts(BipartiteModel):
                         for _ in range(self.n_experts - len(known))]
             predictors.append(ParametricCPD(
                 t,
-                parents=[*self._concepts, selector],
+                parents=[*self._expert_concepts, selector],
                 parametrization={param: MixtureOfExpertsConceptToConcept(experts)},
             ))
 
         return BayesianNetwork(
-            variables=[input_var, latent_var, *self._concepts, selector, *self._tasks],
+            variables=[input_var, latent_var, *extra_variables, *self._concepts, selector, *self._tasks],
             factors=[input_cpd, latent_cpd, *encoders, selector_cpd, *predictors],
         )
 
@@ -275,7 +317,7 @@ class SymbolicMixtureOfConceptBottleneckExperts(BipartiteModel):
     def expert_input_names(self) -> List[str]:
         """Symbol name of each expert input column (one per concept state)."""
         names = []
-        for c in self._concepts:
+        for c in self._expert_concepts:
             for m in c.members:
                 card = self.concept_annotations.concept(m).cardinality
                 states = [m] if card == 1 else [f"{m}_{s}" for s in range(card)]
@@ -334,7 +376,10 @@ class SymbolicMixtureOfConceptBottleneckExperts(BipartiteModel):
 
         # NOTE: ground-truth concepts as SR inputs ("disjoint", as in the paper's code).
         values = self.fully_observed_query(c)
-        concepts = torch.cat([values[v.name] for v in self._concepts], dim=-1)
+        predictor = self.pgm.factors[self._tasks[0].name]
+        concepts = torch.cat([
+            predictor.resolve_value(v, values) for v in self._expert_concepts
+        ], dim=-1)
         names = self.expert_input_names
         out = {}
         for t_name, mixture in self.experts().items():

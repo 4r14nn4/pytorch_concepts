@@ -1,0 +1,9 @@
+# CEM routing through the shared concepts and their input-dependent embeddings.
+defaults:
+  - sym_m_cbe
+  - _self_
+
+model_cls:
+  _target_: torch_concepts.nn.SymbolicMixtureOfConceptBottleneckExpertsCEM
+  embedding_size: 8
+  selector_hidden_layers: 0  # the CEM's linear readout after concept mixing

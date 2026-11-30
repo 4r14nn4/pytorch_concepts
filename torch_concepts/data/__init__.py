@@ -37,6 +37,7 @@ from .datasets.ham10000 import HAM10000Dataset
 from .datasets.wear import WearDataset
 from .datasets.cbis_ddsm import CBISDDSMDataset
 from .datasets.pneumothorax import PneumothoraxDataset
+from .datasets.warehouse import WarehouseDataset
 
 # Re-export datamodules for convenient access
 from .datamodules.bnlearn import BnLearnDataModule
@@ -53,6 +54,7 @@ from .datamodules.ham10000 import HAM10000DataModule
 from .datamodules.wear import WearDataModule
 from .datamodules.cbis_ddsm import CBISDDSMDataModule
 from .datamodules.pneumothorax import PneumothoraxDataModule
+from .datamodules.warehouse import WarehouseDataModule
 
 __all__ = [
     # Submodules
@@ -85,6 +87,7 @@ __all__ = [
     "WearDataset",
     "CBISDDSMDataset",
     "PneumothoraxDataset",
+    "WarehouseDataset",
 
     # DataModules
     "BnLearnDataModule",
@@ -101,4 +104,5 @@ __all__ = [
     "WearDataModule",
     "CBISDDSMDataModule",
     "PneumothoraxDataModule",
+    "WarehouseDataModule",
 ]
