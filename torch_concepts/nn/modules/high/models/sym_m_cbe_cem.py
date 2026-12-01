@@ -1,5 +1,3 @@
-"""Sym-M-CBE with a concept embedding selector."""
-
 import torch
 from torch import nn
 
@@ -12,12 +10,7 @@ from .sym_m_cbe_cbm import SymbolicMixtureOfConceptBottleneckExpertsCBM
 
 
 class SymbolicMixtureOfConceptBottleneckExpertsCEM(SymbolicMixtureOfConceptBottleneckExpertsCBM):
-    """Sym-M-CBE with the library's CEM encoding and mixing layers as selector.
-
-    ``latent -> embeddings -> concepts`` produces the shared concepts. The
-    selector mixes each concept activation with its per-state embeddings;
-    experts continue to receive only the concept values. Embeddings depend on
-    the input, so fixed scalar concepts alone do not fix the routing distribution.
+    """A variant of Sym-M-CBE with a concept embedding selector.
 
     Args:
         embedding_size: Width of each concept-state embedding. Defaults to 8.

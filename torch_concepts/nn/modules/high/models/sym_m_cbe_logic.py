@@ -1,5 +1,3 @@
-"""Sym-M-CBE with a learned Boolean rule as its binary expert selector."""
-
 import math
 
 import sympy
@@ -13,7 +11,7 @@ from .sym_m_cbe_cbm import SymbolicMixtureOfConceptBottleneckExpertsCBM
 
 
 class _LogicalSelector(nn.Module):
-    """Learn a DNF: OR of conjunctions of positive/negative/unused literals."""
+    """Learn a DNF (disjunctive normal form) over binary concepts."""
 
     def __init__(self, names, n_rules, strength):
         super().__init__()
@@ -28,7 +26,7 @@ class _LogicalSelector(nn.Module):
         positive, negative, unused = roles.unbind(-1)
         c = concepts.unsqueeze(-2)
         literals = positive * c + negative * (1 - c) + unused
-        clauses = literals.prod(-1)  # AND within each clause.
+        clauses = self.semantic.conj(*literals.unbind(-1))  # AND within each clause.
         satisfaction = self.semantic.disj(*clauses.unbind(-1))
         score = self.strength * (satisfaction - .5)
         return torch.stack([score, -score], dim=-1)
@@ -51,22 +49,13 @@ class _LogicalSelector(nn.Module):
 
 
 class SymbolicMixtureOfConceptBottleneckExpertsLogic(SymbolicMixtureOfConceptBottleneckExpertsCBM):
-    """Two symbolic experts selected by a learned logical condition over concepts.
+    """A variant of Sym-M-CBE that uses a learned Boolean rule to select an expert based on binary concepts.
 
-    Reuses CMR's :class:`RuleMemory`: each concept in a clause is positive,
-    negated or irrelevant. Clauses are combined in
-    disjunctive normal form (DNF). If the condition is true, choose expert 0;
-    otherwise choose expert 1. Neither the condition nor expert IDs are
-    training labels.
-
-    Training uses soft role probabilities and product fuzzy logic, permitting
-    gradients from the distance loss through the inherited straight-through
-    selector. Evaluation uses the argmax roles and MAP expert selection, so
-    :meth:`selector_rules` describes the actual gate, not a surrogate. This
-    hardening can reduce accuracy: validation must use evaluation mode.
-
-    This small variant deliberately requires two experts and binary selector
-    concepts. Experts may still use continuous or categorical concepts.
+    The rule is expressed in disjunctive normal form (DNF), which can
+    represent any Boolean function over the selector concepts given a
+    sufficient number of conjunctive terms (see Theorem 1.4 in
+    "Boolean Functions: Theory, Algorithms, and Applications" by Yves Crama
+    and Peter L. Hammer).
 
     Args:
         n_logic_rules: Number of conjunctions in the learned DNF; default 1.

@@ -1,5 +1,3 @@
-"""Sym-M-CBE with an additive residual on its concept bottleneck selector."""
-
 import math
 
 from torch import nn
@@ -25,22 +23,14 @@ class _ResidualSelector(nn.Module):
 
 
 class SymbolicMixtureOfConceptBottleneckExpertsResidualCBM(SymbolicMixtureOfConceptBottleneckExpertsCBM):
-    """Sym-M-CBE with selector logits ``CBM(concepts) + weight * residual(latent)``.
-
-    The concept head is always linear and its weights are inspectable. The
-    residual can use information outside the concepts, so fixing concepts
-    alone does not fix routing unless ``residual_weight=0``. The residual
-    affects only the selector; experts still receive only the concepts.
-
-    The selector retains ``_concept_values`` and raw ``_residual_values`` from
-    its latest forward for caller-defined objectives. Losses and their weights
-    are defined by the experiment.
+    """A variant of Sym-M-CBE whose selector is a CBM with an additive residual term.
 
     Args:
         residual_hidden_layers: Hidden layers of the latent-to-logits residual.
             Defaults to 1; 0 gives a linear residual.
         residual_weight: Nonnegative multiplier of the residual logits.
-            Defaults to 1. Set 0 to recover routing through concepts alone.
+            Defaults to 1. Set 0 at construction to route through concepts
+            alone. The value is read-only after construction.
         **kwargs: Arguments of :class:`SymbolicMixtureOfConceptBottleneckExpertsCBM`.
 
     """
@@ -51,8 +41,13 @@ class SymbolicMixtureOfConceptBottleneckExpertsResidualCBM(SymbolicMixtureOfConc
         if not math.isfinite(residual_weight) or residual_weight < 0:
             raise ValueError("residual_weight must be finite and nonnegative.")
         self.residual_hidden_layers = residual_hidden_layers
-        self.residual_weight = residual_weight
+        self._residual_weight = float(residual_weight)
         super().__init__(*args, **kwargs)
+
+    @property
+    def residual_weight(self) -> float:
+        """Initial residual multiplier; read-only after model construction."""
+        return self._residual_weight
 
     def _build_selector_cpd(self, selector, latent_var):
         concept_head = super()._build_selector_cpd(selector, latent_var).parametrization["logits"]

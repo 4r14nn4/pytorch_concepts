@@ -1,22 +1,15 @@
-"""Sym-M-CBE with a concept bottleneck selector."""
-
 from ...low.predictors.linear import LinearConceptToConcept
 from ...mid.factors.cpd import ParametricCPD
 from .sym_m_cbe import SymbolicMixtureOfConceptBottleneckExperts
 
 
 class SymbolicMixtureOfConceptBottleneckExpertsCBM(SymbolicMixtureOfConceptBottleneckExperts):
-    """Sym-M-CBE whose selector reads explicit concept values.
-
-    The routing path is ``latent -> concepts -> selector``. Holding all concept
-    values fixed also fixes the selector distribution, regardless of the input.
-    Concept supervision, interventions, expert distillation and symbolic
-    fine-tuning use the original model's machinery.
+    """A variant of Sym-M-CBE whose selector is a CBM.
 
     Args:
-        selector_hidden_layers: Must be 0. The concept-to-selector head is
-            always a :class:`LinearConceptToConcept` whose weights can be
-            inspected by concept name through ``named_weight``.
+        selector_hidden_layers: Must be 0, matching the standard CBM's linear
+            :class:`LinearConceptToConcept` head. Its weights are inspectable
+            by concept name through ``named_weight``.
         **kwargs: Arguments of :class:`SymbolicMixtureOfConceptBottleneckExperts`.
     """
 
