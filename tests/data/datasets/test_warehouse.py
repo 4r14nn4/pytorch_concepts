@@ -92,12 +92,12 @@ def test_subset_metadata_and_existing_datamodule_loaders(tmp_path):
     assert set(batch["concepts"]["c"].annotations.labels) == set(dm.concept_names)
 
 
-def test_vector_plot_marks_requested_infeasible_route(tmp_path):
+def test_plot_marks_requested_infeasible_route(tmp_path):
     dataset = WarehouseDataset(root=tmp_path, d_range=(6, 6), h_range=(3, 3), repeats=1)
     index = dataset.index_for(6, 3, True, True)
     ax = dataset.plot(index, route="direct")
     assert any(line.get_marker() == "x" for line in ax.lines)
-    assert len(ax.images) == 0  # Native vector artists, not a screenshot.
+    assert len(ax.images) == 1  # The shared warehouse raster is the background.
     ax.figure.savefig(tmp_path / "warehouse.pdf")
     assert (tmp_path / "warehouse.pdf").read_bytes().startswith(b"%PDF")
     plt.close(ax.figure)

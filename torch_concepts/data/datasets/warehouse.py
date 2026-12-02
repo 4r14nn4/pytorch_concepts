@@ -1,4 +1,4 @@
-"""Small warehouse images with exactly two candidate robot-to-parcel routes."""
+"""Small warehouse images with a robot, door and X destination."""
 
 from itertools import product
 import os
@@ -20,14 +20,14 @@ COLORS = {
     "box": (0.61, 0.39, 0.23), "direct": (0.04, 0.54, 0.57),
     "detour": (0.88, 0.48, 0.12),
 }
+RENDER_VERSION = 4
 
 
 def warehouse_map(d, h, door_open, box_present, *, left=1, top=1, shape=None):
-    """Return the two cell paths and the actual traversability mask.
+    """Return the layout and traversability of a warehouse scene.
 
-    Movement is four-neighbour. ``h >= 2`` leaves a wall between the parallel
-    corridors; ``d >= 3`` leaves two distinct interior cells for door and box.
-    The target formula belongs to the generator, never to the trained model.
+    The scene includes two candidate routes (direct and detour), a door, and a box.
+    The traversability mask indicates which cells are walkable.
     """
     if d < 3 or h < 2:
         raise ValueError("The map needs d >= 3 and h >= 2.")
@@ -53,8 +53,8 @@ def warehouse_map(d, h, door_open, box_present, *, left=1, top=1, shape=None):
                 route=route, steps=d if route == "direct" else d + 2 * h)
 
 
-def render_warehouse(scene, cell_size=4):
-    """Render an RGB tensor without text, paths, target values or route labels."""
+def render_warehouse(scene, cell_size=8):
+    """Render the complete pixel-art scene as an RGB tensor."""
     floor = np.empty((*scene["walkable"].shape, 3), dtype=np.float32)
     floor[:] = COLORS["wall"]
     for x, y in scene["direct"] + scene["detour"]:
@@ -66,84 +66,100 @@ def render_warehouse(scene, cell_size=4):
         return image[y * cell_size:(y + 1) * cell_size,
                      x * cell_size:(x + 1) * cell_size]
 
+    def paint(tile_image, x, y, color, width=None):
+        px = int(round(x * (cell_size - 1)))
+        py = int(round(y * (cell_size - 1)))
+        width = max(1, cell_size // 8) if width is None else width
+        radius = width // 2
+        tile_image[max(0, py - radius):min(cell_size, py + radius + 1),
+                   max(0, px - radius):min(cell_size, px + radius + 1)] = color
+
+    def line(tile_image, start, end, color, width=None):
+        distance = max(abs(start[0] - end[0]), abs(start[1] - end[1]))
+        count = max(2, int(distance * cell_size * 2))
+        for amount in np.linspace(0, 1, count):
+            x = start[0] + amount * (end[0] - start[0])
+            y = start[1] + amount * (end[1] - start[1])
+            paint(tile_image, x, y, color, width)
+
+    def rect(tile_image, bounds, color):
+        x0, y0, x1, y1 = bounds
+        left = max(0, min(cell_size - 1, int(round(x0 * cell_size))))
+        top = max(0, min(cell_size - 1, int(round(y0 * cell_size))))
+        right = max(left + 1, min(cell_size, int(round(x1 * cell_size))))
+        bottom = max(top + 1, min(cell_size, int(round(y1 * cell_size))))
+        tile_image[top:bottom, left:right] = color
+
     door = tile(scene["door"])
+    dark = (0.10, 0.13, 0.16)
+    wood = (0.55, 0.36, 0.22)
+    brass = (0.96, 0.80, 0.43)
+    arc_color = (0.34, 0.39, 0.39)
+    rect(door, (.09, .08, .20, .90), dark)  # jamb at the square's upper edge
+    rect(door, (.09, .88, .46, .98), dark)  # short threshold
+    hinge = (.19, .14)
+    paint(door, *hinge, dark, width=max(2, cell_size // 5))
     if scene["door_open"]:
-        door[1:3, 1:-1] = COLORS["open"]
+        # Outlined leaf opened to the right, toward the X; the arc shows its swing.
+        line(door, hinge, (.88, hinge[1]), dark, width=max(3, cell_size // 3))
+        line(door, hinge, (.88, hinge[1]), wood, width=max(1, cell_size // 8))
+        paint(door, .77, hinge[1], brass, width=max(1, cell_size // 8))
+        radius = .65
+        angles = np.linspace(0, np.pi / 2, max(4, cell_size))
+        arc = [(hinge[0] + radius * np.cos(theta),
+                hinge[1] + radius * np.sin(theta)) for theta in angles]
+        for start, end in zip(arc[:-1], arc[1:]):
+            line(door, start, end, arc_color)
     else:
-        door[:, cell_size // 2 - 1:cell_size // 2 + 1] = COLORS["closed"]
+        # The same leaf is closed across the passage, with its handle visible.
+        line(door, hinge, (hinge[0], .88), dark, width=max(3, cell_size // 3))
+        line(door, hinge, (hinge[0], .88), wood, width=max(1, cell_size // 8))
+        paint(door, .34, .70, brass, width=max(1, cell_size // 8))
     if scene["box_present"]:
         box = tile(scene["box"])
-        box[1:-1, 1:-1] = COLORS["box"]
-        np.fill_diagonal(box[..., 0], 0.35)
+        rect(box, (.17, .17, .83, .83), COLORS["box"])
+        line(box, (.22, .22), (.78, .78), (0.90, 0.75, 0.58))
+        line(box, (.22, .78), (.78, .22), (0.90, 0.75, 0.58))
     robot = tile(scene["direct"][0])
-    robot[1:-1, 1:-1] = COLORS["robot"]
-    robot[1, 1] = robot[1, -2] = 1.
-    parcel = tile(scene["direct"][-1])
-    parcel[1:-1, 1:-1] = COLORS["parcel"]
-    parcel[1:-1, cell_size // 2] = 0.95
+    robot_dark = (0.06, 0.19, 0.33)
+    rect(robot, (.19, .28, .81, .79), robot_dark)
+    rect(robot, (.28, .38, .72, .70), COLORS["robot"])
+    line(robot, (.50, .28), (.50, .09), robot_dark)
+    paint(robot, .50, .08, brass)
+    paint(robot, .39, .47, (1., 1., 1.))
+    paint(robot, .61, .47, (1., 1., 1.))
+    rect(robot, (.29, .78, .43, .92), robot_dark)
+    rect(robot, (.57, .78, .71, .92), robot_dark)
+
+    destination = tile(scene["direct"][-1])
+    line(destination, (.16, .16), (.84, .84), dark, width=max(1, cell_size // 7))
+    line(destination, (.84, .16), (.16, .84), dark, width=max(1, cell_size // 7))
     return torch.from_numpy(image).permute(2, 0, 1).contiguous()
 
 
-def plot_warehouse(scene, *, route=None, ax=None, dimensions=True):
-    """Draw a vector map; save its figure as PDF/SVG for a paper.
+def plot_warehouse(scene, *, route=None, ax=None, dimensions=True, image=None, crop=False):
+    """Show the rendered scene with an optional route and dimensions.
 
-    ``route`` may be ``'direct'`` or ``'detour'``, including an infeasible direct
-    route. A red cross then marks the blocking cell. No shortest-path oracle is
-    used to change the requested route.
+    An infeasible direct route is still drawn and marked with a cross. ``image``
+    can supply a cached or transformed image; otherwise the scene is rendered.
     """
     import matplotlib.pyplot as plt
-    from matplotlib.patches import Arc, Circle, FancyArrowPatch, FancyBboxPatch, Rectangle
 
     if route not in (None, "direct", "detour"):
         raise ValueError("route must be None, 'direct' or 'detour'.")
     if ax is None:
         _, ax = plt.subplots(figsize=(7, 4))
     rows, columns = scene["walkable"].shape
-    corridor = set(scene["direct"] + scene["detour"])
-    for y in range(rows):
-        for x in range(columns):
-            color = COLORS["floor"] if (x, y) in corridor else COLORS["wall"]
-            ax.add_patch(Rectangle((x, y), 1, 1, facecolor=color,
-                                   edgecolor="white", linewidth=0.7, zorder=0))
-            if (x, y) not in corridor and 0 < y < rows - 1 and 0 < x < columns - 1:
-                ax.plot([x + .2, x + .8], [y + .4, y + .4], color="#b9c5d2", lw=1)
-                ax.plot([x + .2, x + .8], [y + .65, y + .65], color="#b9c5d2", lw=1)
+    image = render_warehouse(scene) if image is None else image
+    pixels = image.detach().cpu().permute(1, 2, 0).numpy()
+    ax.imshow(pixels, extent=(0, columns, rows, 0), origin="upper",
+              interpolation="nearest", aspect="equal")
 
     if route is not None:
         points = np.asarray(scene[route], dtype=float) + .5
-        ax.plot(points[:, 0], points[:, 1], color=COLORS[route], linewidth=3.8,
+        points[0] += .5 * (points[1] - points[0])
+        ax.plot(points[:, 0], points[:, 1], color=COLORS[route], linewidth=2.5,
                 solid_capstyle="round", solid_joinstyle="round", zorder=3)
-        ax.add_patch(FancyArrowPatch(points[-2], points[-1], arrowstyle="-|>",
-                                     mutation_scale=16, color=COLORS[route], lw=2, zorder=4))
-
-    x, y = scene["door"]
-    color = COLORS["open"] if scene["door_open"] else COLORS["closed"]
-    if scene["door_open"]:
-        ax.plot([x + .15, x + .85], [y + .15, y + .15], color=color, lw=4, zorder=5)
-        ax.add_patch(Arc((x + .15, y + .15), 1.3, 1.3, theta1=0, theta2=90,
-                         color=color, linewidth=1.2, linestyle="--", zorder=4))
-    else:
-        ax.plot([x + .5, x + .5], [y + .05, y + .95], color=color, lw=5, zorder=5)
-        ax.add_patch(Circle((x + .62, y + .5), .045, color="white", zorder=6))
-    if scene["box_present"]:
-        x, y = scene["box"]
-        ax.add_patch(FancyBboxPatch((x + .12, y + .12), .76, .76,
-                                    boxstyle="round,pad=0.01,rounding_size=0.04",
-                                    facecolor=COLORS["box"], edgecolor="#72472b", zorder=6))
-        ax.plot([x + .2, x + .8], [y + .2, y + .8], color="#e6bc8e", lw=1.5, zorder=7)
-        ax.plot([x + .2, x + .8], [y + .8, y + .2], color="#e6bc8e", lw=1.5, zorder=7)
-
-    x, y = scene["direct"][0]
-    ax.add_patch(FancyBboxPatch((x + .13, y + .2), .74, .62,
-                                boxstyle="round,pad=0.01,rounding_size=0.12",
-                                facecolor=COLORS["robot"], edgecolor="white", lw=1.4, zorder=8))
-    for eye in (.34, .66):
-        ax.add_patch(Circle((x + eye, y + .43), .065, color="white", zorder=9))
-    ax.plot([x + .5, x + .5], [y + .2, y + .05], color=COLORS["robot"], lw=2, zorder=8)
-    x, y = scene["direct"][-1]
-    ax.add_patch(Rectangle((x + .17, y + .17), .66, .66, facecolor=COLORS["parcel"],
-                           edgecolor="#a66b14", linewidth=1.3, zorder=8))
-    ax.plot([x + .5, x + .5], [y + .17, y + .83], color="#fff0c9", lw=3, zorder=9)
 
     if route == "direct" and scene["route"] != "direct":
         blocked = scene["box"] if scene["box_present"] else scene["door"]
@@ -160,19 +176,24 @@ def plot_warehouse(scene, *, route=None, ax=None, dimensions=True):
         ax.annotate("", (left - .28, top + .5), (left - .28, bottom + .5), arrowprops=style)
         ax.text(left - .65, top + scene["h"] / 2 + .5, f"h = {scene['h']}",
                 rotation=90, ha="center", va="center", fontsize=10, color="#42546a")
-    ax.set(xlim=(-.25, columns + .15), ylim=(rows + .1, -.2), aspect="equal")
+    if crop:
+        points = np.asarray(scene["direct"] + scene["detour"])
+        left, top = np.maximum(points.min(0) - 1, (0, 0))
+        right, bottom = np.minimum(points.max(0) + 2, (columns, rows))
+    else:
+        left, top, right, bottom = -.25, -.2, columns + .15, rows + .1
+    ax.set(xlim=(left, right), ylim=(bottom, top), aspect="equal")
     ax.axis("off")
     return ax
 
 
 class WarehouseDataset(ConceptDataset):
-    """Procedurally generated warehouse images with two candidate routes.
+    """Dataset of synthetic warehouse scenes with two candidate routes.
 
-    All four door/box states occur for every geometry and rendering offset.
-    Images contain a robot, parcel, door and optional crate. Four-neighbour
-    shortest distance is ``d`` when the door is open and the crate absent,
-    otherwise ``d + 2*h``. Batches expose only images, four annotated concepts
-    and the task ``steps``; there is no expert or route supervision.
+    Scenes contain a robot, a destination marked with an X, a door, and an optional crate.
+    The shortest path depends on the door and crate states, with distance ``d`` when the door is open and the crate is absent, otherwise ``d + 2*h``.
+    Concepts include the horizontal distance ``d``, detour height ``h``, door state ``door_open``, and crate presence ``box_present``.
+    The task is to predict the number of steps in the shortest path given the scene.
 
     Parameters
     ----------
@@ -187,7 +208,7 @@ class WarehouseDataset(ConceptDataset):
     repeats : int, optional
         Number of rendering offsets per geometry. Default: 4.
     cell_size : int, optional
-        Pixels per grid cell, at least 4. Default: 4.
+        Pixels per grid cell, at least 4. Default: 8.
     seed : int, optional
         Local NumPy generator seed. Default: 42.
     concept_subset : list of str, optional
@@ -210,8 +231,9 @@ class WarehouseDataset(ConceptDataset):
     filenames include all generation settings; concept selection does not
     change the saved data. Samples and collation use :class:`ConceptDataset`.
 
-    ``plot`` uses vector artists, so saving its figure as PDF/SVG exports a
-    vector drawing. Matplotlib is imported only when plotting.
+    ``plot`` shows the same raster image as the dataset, with vector overlays
+    for the requested route and dimensions. Matplotlib is imported only when
+    plotting.
 
     Examples
     --------
@@ -230,7 +252,7 @@ class WarehouseDataset(ConceptDataset):
         d_range: Tuple[int, int] = (4, 10),
         h_range: Tuple[int, int] = (2, 5),
         repeats: int = 4,
-        cell_size: int = 4,
+        cell_size: int = 8,
         seed: int = 42,
         concept_subset: Optional[List[str]] = None,
     ):
@@ -268,7 +290,7 @@ class WarehouseDataset(ConceptDataset):
     @property
     def processed_filenames(self) -> List[str]:
         """Cache each generation configuration independently."""
-        tag = (f"d_{self.d_range[0]}_{self.d_range[1]}"
+        tag = (f"render_{RENDER_VERSION}_d_{self.d_range[0]}_{self.d_range[1]}"
                f"_h_{self.h_range[0]}_{self.h_range[1]}"
                f"_repeats_{self.repeats}_cell_{self.cell_size}_seed_{self.seed}")
         return [f"{name}_{tag}.pt" for name in
@@ -328,8 +350,9 @@ class WarehouseDataset(ConceptDataset):
         return int(matches[0])
 
     def plot(self, index, *, route=None, ax=None, dimensions=True):
-        """Draw a row as a vector map, optionally showing a requested route."""
-        return plot_warehouse(self.scene(index), route=route, ax=ax, dimensions=dimensions)
+        """Show a row, optionally overlaying a requested route."""
+        return plot_warehouse(self.scene(index), route=route, ax=ax, dimensions=dimensions,
+                              image=self.input_data[index])
 
     def _subset_rows(self, indices):
         """Keep scene metadata aligned with the base dataset's selected rows."""

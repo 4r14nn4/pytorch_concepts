@@ -18,7 +18,7 @@ class WarehouseDataModule(ConceptDataModule):
     repeats : int, optional
         Rendering offsets per geometry. Default: 4.
     cell_size : int, optional
-        Pixels per grid cell, at least 4. Default: 4.
+        Pixels per grid cell, at least 4. Default: 8.
     generation_seed : int, optional
         Seed for map generation, separate from the split seed. Default: 42.
     concept_subset : list of str, optional
@@ -46,7 +46,7 @@ class WarehouseDataModule(ConceptDataModule):
         d_range=(4, 10),
         h_range=(2, 5),
         repeats=4,
-        cell_size=4,
+        cell_size=8,
         generation_seed=42,
         concept_subset=None,
         **kwargs,
