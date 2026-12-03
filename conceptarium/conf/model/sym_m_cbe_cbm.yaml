@@ -5,4 +5,4 @@ defaults:
 
 model_cls:
   _target_: torch_concepts.nn.SymbolicMixtureOfConceptBottleneckExpertsCBM
-  selector_hidden_layers: 0  # linear, with weights readable by concept name
+  selector_hidden_layers: 0  # Required: the standard CBM selector is linear

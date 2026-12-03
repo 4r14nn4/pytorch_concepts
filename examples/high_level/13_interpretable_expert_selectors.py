@@ -1,24 +1,25 @@
 """
 Interpretable expert selectors on warehouse images
 =================================================
+Experiment described in Section 6.3.2.
 
-Five M-CBE variants share data, geometry-disjoint splits and one image encoder
-per seed. M-CBE (original) trains the encoder; the other variants use its frozen embeddings.
-Training uses true concepts and library losses with Lightning Trainer.fit.
-Evaluation uses predicted concepts. Expert indices are never supervised.
+Specifically, it evaluates interpretable expert selectors on warehouse images.
 
-EXPERT_MODE="fixed" freezes d and d+2h (Prior-M-CBE); "learned" trains affine
-experts and exports their exact coefficients, without a PySR structural search.
-MSE measures the steps prediction; expert accuracy measures expert selection.
+Four variants of the Mixture of Concept Bottleneck Experts (M-CBE) (https://arxiv.org/pdf/2602.02886.pdf) are considered: 
+Original, CBM, Logic, and CEM. Each variant uses a different selector architecture to route inputs to the appropriate experts:
 
-Intervention curves follow Figure 6 of Mixture of Concept Bottleneck Experts:
-https://arxiv.org/pdf/2602.02886
-For each test sample, probability p selects whether all INTERVENTION_CONCEPTS
-are replaced by their true values. Masks are shared across architectures.
-Images, embeddings and formulas stay fixed. Curves show means and 95% confidence
-intervals over seeds; 2x2 matrices count wrong/correct expert choices before
-and after full correction (p=1). All test samples contribute to both reports.
-The final figure shows one test image at the configured blur levels.
+- **Original** uses a latent gate to select experts based on input embeddings.
+- **CBM** uses a CBM-based selector to route inputs based on concept values.
+- **Logic** uses a rule-based gate to route inputs based on concept values.
+- **CEM** uses a CEM-based selector to route inputs based on concept embeddings.
+
+Training is teacher-forced, meaning that the ground-truth concept values are provided to the selector during training.
+
+To isolate the effect of the selector, the experts themselves are kept fixed, as in Prior-M-CBE. Moreover, the selector's input is restricted to a subset of concepts, as specified by `SELECTOR_CONCEPTS`.
+
+We then assess the selector's performance on blurred inputs when interventions are applied to the specified concepts (`SELECTOR_CONCEPTS`).
+
+An illustrative example of the intervention setup on a single blurred input is also provided.
 """
 
 # %%
@@ -27,8 +28,7 @@ EXPERT_CONCEPTS = ["d", "h"]           # Keep routing concepts out of learned ex
 SELECTOR_CONCEPTS = ["door_open", "box_present"]  # Same choices.
 INTERVENTION_CONCEPTS = ["door_open", "box_present"]
 EXPERT_MODE = "fixed"                    # "fixed": freeze the true equations.
-RESIDUAL_ORTHOGONALITY_WEIGHT = 0.01       # Explicit loss term for the residual variant.
-RESIDUAL_MAGNITUDE_WEIGHT = 0.5            # Penalize the residual contribution to selector logits.
+RESIDUAL_L2_WEIGHT = 0.01  # PCBM L2 penalty on residual classifier weights.
 SEEDS = [0, 1, 2, 3, 4]
 DATA_SEED = 42
 SPLIT_SEED = 42
@@ -45,12 +45,14 @@ import argparse
 import json
 import logging
 from pathlib import Path
+import textwrap
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from matplotlib.font_manager import FontProperties
 from pytorch_lightning import Trainer
 from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 import sympy
@@ -60,7 +62,7 @@ from torchvision.transforms.functional import gaussian_blur
 
 from torch_concepts import seed_everything
 from torch_concepts.data import WarehouseDataModule
-from torch_concepts.data.datasets.warehouse import CONCEPT_NAMES
+from torch_concepts.data.datasets.warehouse import CONCEPT_NAMES, plot_warehouse
 from torch_concepts.data.splitters import FixedIndicesSplitter
 from torch_concepts.env import DATA_ROOT
 from torch_concepts.nn import (
@@ -98,6 +100,7 @@ DISPLAY_NAMES = {
 VARIANT_COLORS = dict(zip(VARIANTS, ["#4278df", "#e69539", "#4b9b70", "#9670bd", "#cf6572"]))
 TRUE_FORMULAS = [sympy.sympify("d"), sympy.sympify("d + 2*h")]
 TRUE_CONDITION = "door_open AND NOT box_present"
+BINARY_CONCEPTS = ("door_open", "box_present")
 
 
 # %%
@@ -143,59 +146,29 @@ class WarehouseEncoder(nn.Sequential):
         )
 
 
-class ResidualOrthogonalityLoss(nn.Module):
-    """Training-only squared Frobenius norm of centered cross-covariance.
+class ResidualL2Loss(nn.Module):
+    """L2 penalty on residual classifier weights (PCBM, Appendix A).
 
-    Compare the concepts received by the selector with its raw residual logits.
-    Formula: scCBGM, Section 2.3, Eq. 8; applying it to the selector is a local
-    adaptation. Zero covariance does not guarantee statistical independence.
-    https://arxiv.org/html/2606.07760v1#S2.SS3
+    Yuksekgonul, Wang and Zou, ICLR 2023:
+    https://arxiv.org/html/2205.15480
     """
 
     def forward(self, input, target, model):
         selector = model.pgm.factors["selector"].parametrization["logits"]
-        if selector._residual_values is None:
-            raise RuntimeError("Run a forward pass through the selector before computing its penalty.")
-        concepts = selector._concept_values.reshape(-1, selector._concept_values.shape[-1])
-        residual = selector._residual_values.reshape(-1, selector._residual_values.shape[-1])
-        if not model.training or len(concepts) < 2 or selector.weight == 0:
-            return residual.sum() * 0
-        concepts = concepts - concepts.mean(0, keepdim=True)
-        residual = residual - residual.mean(0, keepdim=True)
-        covariance = concepts.T @ residual / (len(concepts) - 1)
-        return covariance.square().sum()
-
-
-class ResidualMagnitudeLoss(nn.Module):
-    """L2 penalty on decision-relevant residual logits (local adaptation of Eq. 9).
-
-    Reference: Incremental Residual Concept Bottleneck Models, CVPR 2024.
-    """
-
-    def forward(self, input, target, model):
-        selector = model.pgm.factors["selector"].parametrization["logits"]
-        if selector._residual_values is None:
-            raise RuntimeError("Run a forward pass through the selector before computing its penalty.")
-        contribution = selector.weight * selector._residual_values
-        contribution = contribution - contribution.mean(dim=-1, keepdim=True)
-        if not model.training:
-            return contribution.sum() * 0
-        return contribution.square().mean()
+        return sum(layer.weight.square().sum() for layer in selector.residual_head.modules()
+                   if isinstance(layer, nn.Linear))
 
 
 def make_model(name, dataset, expert_concepts=EXPERT_CONCEPTS,
                selector_concepts=SELECTOR_CONCEPTS, steps=TRAIN_STEPS,
                expert_mode=EXPERT_MODE, backbone=None,
                selector_hidden_layers=None,
-               residual_orthogonality_weight=RESIDUAL_ORTHOGONALITY_WEIGHT,
-               residual_magnitude_weight=RESIDUAL_MAGNITUDE_WEIGHT,
+               residual_l2_weight=RESIDUAL_L2_WEIGHT,
                residual_weight=1.0):
     if expert_mode not in ("fixed", "learned"):
         raise ValueError("EXPERT_MODE must be 'fixed' or 'learned'.")
-    if not np.isfinite(residual_orthogonality_weight) or residual_orthogonality_weight < 0:
-        raise ValueError("residual_orthogonality_weight must be finite and nonnegative.")
-    if not np.isfinite(residual_magnitude_weight) or residual_magnitude_weight < 0:
-        raise ValueError("residual_magnitude_weight must be finite and nonnegative.")
+    if not np.isfinite(residual_l2_weight) or residual_l2_weight < 0:
+        raise ValueError("residual_l2_weight must be finite and nonnegative.")
     if not np.isfinite(residual_weight) or residual_weight < 0:
         raise ValueError("residual_weight must be finite and nonnegative.")
     if selector_hidden_layers is None:
@@ -216,18 +189,11 @@ def make_model(name, dataset, expert_concepts=EXPERT_CONCEPTS,
         continuous=nn.MSELoss(),
     )
     is_residual = issubclass(VARIANTS[name], SymbolicMixtureOfConceptBottleneckExpertsResidualCBM)
-    if is_residual:
-        losses, weights, names = [loss], [1.], ["supervised"]
-        if residual_magnitude_weight > 0:
-            losses.append(ResidualMagnitudeLoss())
-            weights.append(residual_magnitude_weight)
-            names.append("residual_magnitude")
-        if residual_orthogonality_weight > 0:
-            losses.append(ResidualOrthogonalityLoss())
-            weights.append(residual_orthogonality_weight)
-            names.append("residual_orthogonality")
-        if len(losses) > 1:
-            loss = CompositeLoss(losses, weights=weights, names=names)
+    if is_residual and residual_l2_weight > 0:
+        # The former concept-residual correlation penalty is intentionally disabled.
+        loss = CompositeLoss([loss, ResidualL2Loss()],
+                             weights=[1., residual_l2_weight],
+                             names=["supervised", "residual_l2"])
     model_kwargs = {}
     if issubclass(VARIANTS[name], SymbolicMixtureOfConceptBottleneckExpertsResidualCBM):
         model_kwargs["residual_weight"] = residual_weight
@@ -342,13 +308,14 @@ def table(frame, columns, folder, name, title):
 def plot_interventions(frame, folder):
     """Plot metric means and expert-correction counts."""
     sigmas = sorted(frame["sigma"].unique())
+    curve_variants = [name for name in VARIANTS if name != "Sym-CBM-Residual"]
     metrics = [("mse", "Task MSE", 1), ("expert_accuracy", "Expert accuracy (%)", 100)]
     fig, axes = plt.subplots(2, len(sigmas), figsize=(4 * len(sigmas), 6),
                              squeeze=False, sharex=True, sharey="row")
     for col, sigma in enumerate(sigmas):
         for row, (metric, label, scale) in enumerate(metrics):
             ax = axes[row, col]
-            for name in VARIANTS:
+            for name in curve_variants:
                 data = frame[(frame["model_id"] == name) & (frame["sigma"] == sigma)]
                 if data.empty:
                     continue
@@ -362,8 +329,10 @@ def plot_interventions(frame, folder):
             if row == 0:
                 ax.set_title(f"Blur σ = {sigma:g} px")
             ax.grid(alpha=.25)
-    axes[0, 0].legend(fontsize=8)
-    fig.tight_layout()
+    handles, labels = axes[0, 0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=len(labels),
+               bbox_to_anchor=(.5, .01), frameon=False, fontsize=8)
+    fig.tight_layout(rect=(0, .09, 1, 1))
     save_figure(fig, folder, "warehouse-interventions")
 
     counts = ["wrong_to_wrong", "wrong_to_correct", "correct_to_wrong", "correct_to_correct"]
@@ -391,18 +360,148 @@ def plot_interventions(frame, folder):
     save_figure(fig, folder, "05_expert_confusion_matrices")
 
 
-def plot_blur_example(images, index, sigmas, folder):
-    """Show one existing warehouse image with the configured blur levels."""
-    image = images[int(index)].unsqueeze(0)
-    fig, axes = plt.subplots(1, len(sigmas) + 1,
-                             figsize=(3 * (len(sigmas) + 1), 3), squeeze=False)
-    for ax, sigma in zip(axes[0], [0, *sigmas]):
-        shown = blur_images(image, sigma)[0].permute(1, 2, 0).cpu()
-        ax.imshow(shown)
-        ax.set_title("Original" if sigma == 0 else f"Blur σ = {sigma:g} px")
-        ax.axis("off")
-    fig.tight_layout()
-    save_figure(fig, folder, "06_blur_example")
+def example_panel(model, before, after, position, correct_expert, routes, truth, task_truth):
+    formulas = symbolic_experts(model)
+    formulas = [value[0] if isinstance(value, (list, tuple)) and len(value) == 1 else value
+                for value in formulas]
+    explanations = model.selector_rules() if isinstance(
+        model, SymbolicMixtureOfConceptBottleneckExpertsLogic
+    ) else None
+    panel = {}
+    for state, output in (("before", before), ("after", after)):
+        expert = int(output.logits["selector"].tensor[position].argmax())
+        steps = float(output.value["steps"].tensor[position].item())
+        true_steps = float(task_truth.tensor[position].item())
+        panel[state] = dict(
+            expert=expert,
+            route=routes[expert],
+            selected_function=str(formulas[expert]),
+            correct_expert=correct_expert,
+            correct_route=routes[correct_expert],
+            correct_function=str(formulas[correct_expert]),
+            steps=steps,
+            true_steps=true_steps,
+            squared_error=(steps - true_steps) ** 2,
+            concepts={name: display_concept_value(
+                name, output.samples[name].tensor[position].item()
+            ) for name in truth},
+            true_concepts={name: display_concept_value(
+                name, truth[name].tensor[position].item()
+            ) for name in truth},
+            explanation=(str(explanations[expert]) if explanations is not None
+                         else "latent image features"),
+        )
+    return panel
+
+
+def display_concept_value(name, value):
+    """Keep binary concepts as integer decisions in the intervention figure."""
+    value = float(value)
+    return int(value >= .5) if name in BINARY_CONCEPTS else value
+
+
+def plot_blur_example(dataset, images, example, folder):
+    """Show the clean reference and both models before/after one concept repair."""
+    if example is None:
+        print("No single-concept route repair found; figure 06 was not created.", flush=True)
+        return
+    fig = plt.figure(figsize=(22, 9))
+    grid = fig.add_gridspec(
+        3, 5, height_ratios=[.7, 1., 1.],
+        width_ratios=[1., 1.25, .1, 1., 1.25], hspace=.07, wspace=.06,
+    )
+    scene = dataset.scene(example["index"])
+    clean = images[example["index"]]
+    ax = fig.add_subplot(grid[0, :])
+    plot_warehouse(scene, route=example["clean_route"], ax=ax, image=clean,
+                   dimensions=False, crop=True)
+    intervention_name = "door" if example["concept"] == "door_open" else "box"
+    ax.set_title(
+        f"Clean reference · correct route: {example['clean_route']} · "
+        f"intervention: {intervention_name}="
+        f"{int(example['true_concepts'][example['concept']])}",
+        fontsize=14, pad=8,
+    )
+    blurred = example["blurred_image"]
+    panels = []
+    letters = iter("abcd")
+    for row, name in ((1, "Sym"), (2, "Sym-CBM-Logic")):
+        for panel_index, state in enumerate(("before", "after")):
+            panel = example["panels"][name][state]
+            image_col = 0 if panel_index == 0 else 3
+            image_ax = fig.add_subplot(grid[row, image_col])
+            plot_warehouse(scene, route=example["routes"][name][panel["expert"]],
+                           ax=image_ax, image=blurred, dimensions=False, crop=True)
+            image_ax.set_title(f"({next(letters)}) {name} · {state.upper()}",
+                               fontsize=13, pad=6)
+            text_ax = fig.add_subplot(grid[row, image_col + 1])
+            text_ax.axis("off")
+            panels.append((image_ax, text_ax, panel, name, state))
+    fig.subplots_adjust(left=.025, right=.975, top=.97, bottom=.03)
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    value_fontsize = 12
+    value_font = FontProperties(family=plt.rcParams["font.family"], size=value_fontsize)
+    value_x = .28
+    for image_ax, text_ax, panel, name, state in panels:
+        image_bounds = image_ax.images[-1].get_window_extent(renderer)
+        visible_top = min(image_bounds.y1, image_ax.bbox.y1)
+        text_bounds = text_ax.get_window_extent(renderer)
+        y = (visible_top - text_bounds.y0) / text_bounds.height
+        routing = "correct" if panel["expert"] == panel["correct_expert"] else "incorrect"
+        function = panel["selected_function"].replace("2.0", "2")
+        reference = panel["correct_function"].replace("2.0", "2")
+        concept_names = (("d", "d"), ("h", "h"),
+                         ("door_open", "door"), ("box_present", "box"))
+        rows = (
+            ("SELECTION", f"E{panel['expert']} · {panel['route'].upper()} ({routing}) · {function}"),
+            ("REFERENCE", f"E{panel['correct_expert']} · {panel['correct_route'].upper()} · {reference}"),
+            ("TASK", f"{panel['steps']:.2f} steps · target {panel['true_steps']:.0f} · squared error {panel['squared_error']:.3f}"),
+            ("CONT. P/T", " · ".join(
+                f"{short}={panel['concepts'][name]:.2f}/{panel['true_concepts'][name]:.2f}"
+                for name, short in concept_names if name not in BINARY_CONCEPTS
+            )),
+            ("BINARY", None),
+            ("EXPLANATION", panel["explanation"]),
+        )
+        text_ax.plot([.02, .98], [y, y], color="#d5d9dd", lw=.65,
+                     transform=text_ax.transAxes, clip_on=True)
+        row_height = .42
+        for label, value in rows:
+            center = y - row_height / 2 / text_bounds.height * fig.dpi
+            text_ax.text(.02, center, label, va="center", ha="left",
+                         fontsize=10.5, fontweight="bold", color="#626e7a",
+                         transform=text_ax.transAxes, clip_on=True)
+            if label == "BINARY":
+                binary_values = (
+                    (f"door={panel['concepts']['door_open']}",
+                     "#16803c" if state == "after" and example["concept"] == "door_open" else "#202124"),
+                    (" · ", "#202124"),
+                    (f"box={panel['concepts']['box_present']}", "#202124"),
+                )
+                x = value_x
+                for part, color in binary_values:
+                    text_ax.text(
+                        x, center, part, va="center", ha="left",
+                        fontsize=value_fontsize, color=color,
+                        transform=text_ax.transAxes, clip_on=True,
+                    )
+                    width, _, _ = renderer.get_text_width_height_descent(
+                        part, value_font, ismath=False,
+                    )
+                    x += width / text_bounds.width
+            else:
+                wrapped = textwrap.fill(value, width=48, break_long_words=True,
+                                        break_on_hyphens=False)
+                text_ax.text(
+                    value_x, center, wrapped, va="center", ha="left",
+                    fontsize=value_fontsize, linespacing=1.0, color="#202124",
+                    transform=text_ax.transAxes, clip_on=True,
+                )
+            y -= row_height / text_bounds.height * fig.dpi
+            text_ax.plot([.02, .98], [y, y], color="#d5d9dd", lw=.65,
+                         transform=text_ax.transAxes, clip_on=True)
+    save_figure(fig, folder, "06_blur_intervention")
 
 
 # %%
@@ -414,10 +513,8 @@ def main(argv=None):
     parser.add_argument("--steps", type=int, default=TRAIN_STEPS)
     parser.add_argument("--residual-weight", type=float, default=1.0,
                         help="Multiplier on residual selector logits (default: 1.0).")
-    parser.add_argument(
-        "--residual-magnitude-weight", type=float, default=RESIDUAL_MAGNITUDE_WEIGHT,
-        help="Weight of the squared residual-logit contribution penalty.",
-    )
+    parser.add_argument("--residual-l2-weight", type=float, default=RESIDUAL_L2_WEIGHT,
+                        help="L2 coefficient for residual classifier weights.")
     parser.add_argument("--train-only", action="store_true",
                         help="Train all models and select validation checkpoints without generating test figures.")
     args = parser.parse_args(argv)
@@ -425,8 +522,8 @@ def main(argv=None):
         parser.error("Steps must be positive and seeds distinct.")
     if not np.isfinite(args.residual_weight) or args.residual_weight < 0:
         parser.error("--residual-weight must be finite and nonnegative.")
-    if not np.isfinite(args.residual_magnitude_weight) or args.residual_magnitude_weight < 0:
-        parser.error("--residual-magnitude-weight must be finite and nonnegative.")
+    if not np.isfinite(args.residual_l2_weight) or args.residual_l2_weight < 0:
+        parser.error("--residual-l2-weight must be finite and nonnegative.")
     model_names = list(VARIANTS)
     probabilities = sorted(set(INTERVENTION_PROBABILITIES))
     if not {0, 1}.issubset(probabilities) or any(not 0 <= p <= 1 for p in probabilities):
@@ -470,8 +567,7 @@ def main(argv=None):
         early_stopping_patience=EARLY_STOPPING_PATIENCE,
         checkpoint_selection="lowest validation loss",
         residual_weight=args.residual_weight,
-        residual_magnitude_weight=args.residual_magnitude_weight,
-        residual_orthogonality_weight=RESIDUAL_ORTHOGONALITY_WEIGHT,
+        residual_l2_weight=args.residual_l2_weight,
         blur=BLUR_SIGMAS,
         interventions=intervention_names,
         intervention_probabilities=probabilities,
@@ -487,6 +583,7 @@ def main(argv=None):
     print(f"Expert mode: {args.expert_mode}; expert concepts: {experts}; selector concepts: {selectors}; interventions: {intervention_names}", flush=True)
     print(f"Split rows: {[len(i) for i in splits]}; seeds: {args.seeds}", flush=True)
     task_rows, intervention_rows = [], []
+    figure_example = None
     test = splits[2]
     target = dataset.concepts[test]
     true_mechanism = (~(target["door_open"].tensor.bool() & ~target["box_present"].tensor.bool())).long().flatten()
@@ -512,7 +609,7 @@ def main(argv=None):
             model = make_model(name, dataset, experts, selectors, steps=args.steps,
                                expert_mode=args.expert_mode, backbone=backbone,
                                selector_hidden_layers=SELECTOR_HIDDEN_LAYERS[name],
-                               residual_magnitude_weight=args.residual_magnitude_weight,
+                               residual_l2_weight=args.residual_l2_weight,
                                residual_weight=args.residual_weight)
             checkpoint = folder / f"{name}.pt"
             checkpoint_callback = ModelCheckpoint(
@@ -573,9 +670,81 @@ def main(argv=None):
             ))
 
             # Probability sweep with the same intervention masks across models.
-            for sigma in BLUR_SIGMAS:
+            for sigma in sorted(BLUR_SIGMAS, reverse=True):
                 x = inputs[sigma]
                 before = model(query, input=x)
+                if name == "Sym-CBM-Logic" and figure_example is None:
+                    original = models["Sym"]
+                    original_routes = ({0: "direct", 1: "detour"}
+                                       if args.expert_mode == "fixed"
+                                       else match_routes(original, dataset))
+                    if args.expert_mode == "fixed":
+                        original_true = true_mechanism
+                    else:
+                        original_direct = next(
+                            i for i, route in original_routes.items() if route == "direct"
+                        )
+                        original_true = torch.where(
+                            true_mechanism == 0, original_direct, 1 - original_direct
+                        )
+                    original_query = original.concept_names + ["selector"]
+                    original_before = original(original_query, input=test_images[sigma])
+                    original_selected = original_before.logits["selector"].tensor.argmax(-1)
+                    original_wrong = original_selected != original_true
+                    wrong = torch.stack([
+                        (before.samples[n].tensor.flatten() >= .5)
+                        != target[n].tensor.flatten().bool()
+                        for n in intervention_names
+                    ], dim=1)
+                    exactly_one_wrong = wrong.sum(1) == 1
+                    before_expert = before.logits["selector"].tensor.argmax(-1)
+                    before_error = (before.value["steps"].tensor.flatten() - y).square()
+                    for concept_index, concept in enumerate(intervention_names):
+                        if not bool((exactly_one_wrong & wrong[:, concept_index]).any()):
+                            continue
+                        corrected = model(
+                            [n for n in query if n != concept], input=x,
+                            evidence={concept: target[concept].tensor},
+                        )
+                        after_expert = corrected.logits["selector"].tensor.argmax(-1)
+                        after_error = (corrected.value["steps"].tensor.flatten() - y).square()
+                        repair = (exactly_one_wrong & wrong[:, concept_index]
+                                  & (before_expert != true_expert)
+                                  & original_wrong
+                                  & (after_expert == true_expert)
+                                  & (after_error < before_error))
+                        if bool(repair.any()):
+                            position = int(repair.nonzero(as_tuple=True)[0][0])
+                            index = int(test[position])
+                            logic_true = int(true_expert[position])
+                            concept_truth = {n: target[n] for n in CONCEPT_NAMES}
+                            logic_panel = example_panel(
+                                model, before, corrected, position, logic_true,
+                                routes, concept_truth, target["steps"],
+                            )
+                            original_after = original(
+                                [n for n in original_query if n != concept],
+                                input=test_images[sigma],
+                                evidence={concept: target[concept].tensor},
+                            )
+                            original_panel = example_panel(
+                                original, original_before, original_after, position,
+                                int(original_true[position]),
+                                original_routes, concept_truth, target["steps"],
+                            )
+                            figure_example = dict(
+                                seed=seed, sigma=sigma, index=index, concept=concept,
+                                blurred_image=test_images[sigma][position],
+                                routes={"Sym": original_routes, "Sym-CBM-Logic": routes},
+                                clean_route=routes[logic_true],
+                                panels={"Sym": original_panel, "Sym-CBM-Logic": logic_panel},
+                                true_concepts={
+                                    n: display_concept_value(
+                                        n, target[n].tensor[position].item()
+                                    ) for n in CONCEPT_NAMES
+                                },
+                            )
+                            break
                 for p in probabilities:
                     after = before
                     if p > 0:
@@ -599,7 +768,7 @@ def main(argv=None):
     table(task_frame, {"mse": "MSE", "expert_accuracy": "Expert accuracy"}, args.output_dir,
           "01_task_error", f"1. Clean-image task error and expert selection ({args.expert_mode} experts)")
     plot_interventions(intervention_frame, args.output_dir)
-    plot_blur_example(images, test[0], BLUR_SIGMAS, args.output_dir)
+    plot_blur_example(dataset, images, figure_example, args.output_dir)
     print(f"\nPer-seed CSV results and PDF figures: {args.output_dir.resolve()}", flush=True)
 
 
