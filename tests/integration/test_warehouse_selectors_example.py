@@ -13,7 +13,7 @@ import torch
 
 @pytest.fixture
 def example(monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "examples/high_level"))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples/high_level"))
     return import_module("13_interpretable_expert_selectors")
 
 
@@ -76,22 +76,53 @@ def test_noise_is_reproducible_clipped_and_optional(example):
 
 
 def test_example_choice_prefers_the_reference_narrative(example):
-    def candidate(seed, original_changes, same, changed, route):
-        state = lambda expert, error: dict(expert=expert, squared_error=error)
-        return dict(seed=seed, position=0, d=6., h=3., same_concept_predictions=same,
-                    changed_concepts=changed, true_route=route,
-                    original=dict(before=state(1, 4.), after=state(0 if original_changes else 1, 4.)),
-                    logic=dict(before=state(1, 4.), after=state(0, 0.)))
+    def candidate(seed, original_changes, same, changed):
+        state = lambda expert: dict(expert=expert)
+        return dict(seed=seed, position=0, same_concept_predictions=same,
+                    changed_concepts=changed, true_route="direct",
+                    original=dict(before=state(1), after=state(0 if original_changes else 1)),
+                    logic=dict(before=state(1), after=state(0)))
 
-    best = candidate(3, False, True, ["door_open"], "direct")
-    others = [candidate(0, True, True, ["door_open"], "direct"),
-              candidate(1, False, False, ["door_open"], "direct"),
-              candidate(2, False, True, ["door_open", "box_present"], "direct"),
-              candidate(0, False, True, [], "direct")]
+    best = candidate(3, False, True, ["door_open"])
+    others = [candidate(0, True, True, ["door_open"]),
+              candidate(1, False, False, ["door_open"]),
+              candidate(2, False, True, ["door_open", "box_present"]),
+              candidate(0, False, True, [])]
     assert example.find_example(others + [best]) is best
-    compact = dict(best, seed=4, d=4.)
-    assert example.find_example([best, compact]) is compact
+    # Remaining ties go to the first candidate (seed, then test position).
+    assert example.find_example([best, dict(best, seed=4)]) is best
     assert example.find_example([]) is None
+
+
+def test_only_samples_whose_correct_route_is_direct_qualify(example):
+    """Both models wrong before and Logic right after is not enough: the
+    figure needs the direct path as the correct route."""
+    door, box = [1, 1, 0, 0], [0, 0, 1, 1]          # direct, direct, detour, detour
+    truth = concepts(door, box)
+    truth["steps"] = SimpleNamespace(tensor=torch.tensor([[4.], [6.], [8.], [10.]]))
+    true_expert = example.true_expert_index(truth)    # [0, 0, 1, 1]
+
+    def output(experts, concepts_=None):
+        experts = torch.tensor(experts)
+        logits = torch.nn.functional.one_hot(experts, 2).float()
+        samples = {n: SimpleNamespace(tensor=torch.tensor(v, dtype=torch.float32)[:, None])
+                   for n, v in (concepts_ or {}).items()}
+        return SimpleNamespace(logits={"selector": SimpleNamespace(tensor=logits)},
+                               value={"steps": SimpleNamespace(tensor=torch.zeros(4, 1))},
+                               samples=samples)
+
+    # Every sample: both models pick the wrong expert, Logic picks the right one after.
+    wrong = (1 - true_expert).tolist()
+    predicted = {"door_open": [0, 0, 0, 0], "box_present": [0, 0, 1, 1]}
+    outputs = {name: {"before": output(wrong, predicted), "after": output(after)}
+               for name, after in (("Sym", wrong), ("Sym-CBM-Logic", true_expert.tolist()))}
+    candidates = example.example_candidates(0, torch.arange(4), truth, true_expert, outputs)
+
+    assert [c["position"] for c in candidates] == [0, 1]
+    assert all(c["true_route"] == "direct" for c in candidates)
+    assert all(c["logic"]["before"]["route"] == "detour" for c in candidates)
+    assert all(c["logic"]["after"]["route"] == "direct" for c in candidates)
+    assert candidates[0]["changed_concepts"] == ["door_open"]
 
 
 def test_main_trains_intervenes_and_reloads(example, small_run, capsys):
@@ -117,6 +148,7 @@ def test_main_trains_intervenes_and_reloads(example, small_run, capsys):
     assert set(evaluation["logic_rules"]) == {"0", "1"}
     if evaluation["example"] is not None:
         chosen = evaluation["example"]
+        assert chosen["true_route"] == "direct"
         assert chosen["original"]["before"]["expert"] != chosen["true_expert"]
         assert chosen["logic"]["before"]["expert"] != chosen["true_expert"]
         assert chosen["logic"]["after"]["expert"] == chosen["true_expert"]

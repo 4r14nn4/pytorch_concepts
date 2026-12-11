@@ -54,7 +54,7 @@ def test_balanced_states_named_labels_and_reproducibility(tmp_path):
     torch.testing.assert_close(dataset.layouts, duplicate.layouts)
     torch.testing.assert_close(dataset.group_ids, duplicate.group_ids)
     torch.testing.assert_close(dataset.concepts.tensor, duplicate.concepts.tensor)
-    assert dataset.input_data.shape == (48, 3, 28, 40)
+    assert dataset.input_data.shape == (48, 3, 56, 80)  # default cell_size=8
     assert dataset.input_data.dtype == torch.float32
     assert 0 <= dataset.input_data.min() <= dataset.input_data.max() <= 1
     assert set(dataset.concept_names) == {"d", "h", "door_open", "box_present", "steps"}
@@ -88,7 +88,7 @@ def test_subset_metadata_and_existing_datamodule_loaders(tmp_path):
                              workers=0, splitter=FixedIndicesSplitter(list(range(16)), [16, 17], list(range(18, 24))))
     dm.setup()
     batch = next(iter(dm.train_dataloader()))
-    assert batch["inputs"]["x"].shape == (4, 3, 28, 40)
+    assert batch["inputs"]["x"].shape == (4, 3, 56, 80)
     assert set(batch["concepts"]["c"].annotations.labels) == set(dm.concept_names)
 
 

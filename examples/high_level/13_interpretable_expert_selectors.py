@@ -19,9 +19,10 @@ path is correct iff ``door_open AND NOT box_present``.
 The test images receive one Gaussian pixel-noise perturbation. Ground-truth
 interventions then replace both selector concepts, for a growing fraction of
 test samples, and the script reports task MSE and expert-selection accuracy.
-Finally it looks for a test sample in which, before the intervention, both
-M-CBE (original) and M-CBE (CBM Logic) select the wrong route, and after the
-intervention M-CBE (CBM Logic) selects the correct one.
+Finally it looks for a test sample whose correct route is the direct path, in
+which, before the intervention, both M-CBE (original) and M-CBE (CBM Logic)
+select the detour, and after the intervention M-CBE (CBM Logic) restores the
+direct path.
 
 Output: ``warehouse-interventions.pdf`` (qualitative example, expert accuracy
 and task MSE), per-seed CSV results and ``example.json``.
@@ -225,13 +226,12 @@ def binary_concepts(output):
 def find_example(candidates):
     """Pick the clearest qualifying case; ``candidates`` are already qualifying.
 
-    Every candidate has both models on the wrong route before the intervention
-    and CBM Logic on the correct one after it. Ties prefer the reference
-    narrative: at least one binary concept is actually corrected, the original
-    model keeps its route, both models made the same concept mistake, a single
-    concept is corrected, the correct route is the
-    direct one and the Logic task error decreases. A final, purely visual
-    tie-break prefers compact scenes (low ``d / h``), which plot larger.
+    Every candidate has the direct path as the correct route, both models on the
+    detour before the intervention and CBM Logic on the direct path after it.
+    Preference, in order: at least one binary concept is actually corrected,
+    the original model keeps its route, both models made the same concept
+    mistake, a single concept is corrected. Remaining ties go to the first
+    candidate, in seed and test-position order.
     """
     if not candidates:
         return None
@@ -244,9 +244,11 @@ def find_example(candidates):
 
 
 def example_candidates(seed, test, target, true_expert, outputs):
-    """Test samples where both selectors start wrong and Logic is repaired."""
+    """Test samples whose correct route is direct, where both selectors start on
+    the detour and Logic restores the direct path after the intervention."""
     original, logic = outputs["Sym"], outputs["Sym-CBM-Logic"]
-    qualifies = ((selected_expert(original["before"]) != true_expert)
+    qualifies = ((true_expert == ROUTES.index("direct"))
+                 & (selected_expert(original["before"]) != true_expert)
                  & (selected_expert(logic["before"]) != true_expert)
                  & (selected_expert(logic["after"]) == true_expert))
     truth = {n: target[n].tensor.flatten().long() for n in SELECTOR_CONCEPTS}
@@ -270,8 +272,6 @@ def example_candidates(seed, test, target, true_expert, outputs):
             true_expert=expert, true_route=ROUTES[expert],
             true_formula=str(TRUE_FORMULAS[expert]), true_steps=float(y[position]),
             true_concepts={n: int(truth[n][position]) for n in SELECTOR_CONCEPTS},
-            d=float(target["d"].tensor.flatten()[position]),
-            h=float(target["h"].tensor.flatten()[position]),
             changed_concepts=[n for n in SELECTOR_CONCEPTS
                               if logic_before[n] != int(truth[n][position])],
             same_concept_predictions=logic_before == models["original"]["before"]["concepts"],
@@ -540,7 +540,8 @@ def main(argv=None):
                       qualifying_examples=len(candidates), example=example)
     (args.output_dir / "example.json").write_text(json.dumps(evaluation, indent=2), encoding="utf-8")
     if example is None:
-        print("\nNo test sample where both selectors start wrong and Logic is repaired.", flush=True)
+        print("\nNo test sample where the direct path is correct, both selectors start on the "
+              "detour and Logic restores the direct path.", flush=True)
     else:
         print(f"\nExample: seed {example['seed']}, test position {example['position']} "
               f"(dataset row {example['index']}), corrected {example['changed_concepts']}; "
