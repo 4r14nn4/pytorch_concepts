@@ -10,7 +10,7 @@ from .sym_m_cbe_cbm import SymbolicMixtureOfConceptBottleneckExpertsCBM
 
 
 class SymbolicMixtureOfConceptBottleneckExpertsCEM(SymbolicMixtureOfConceptBottleneckExpertsCBM):
-    """A variant of Sym-M-CBE with a concept embedding selector.
+    """A variant of Sym-M-CBE with a CEM-based selector (see cem.py).
 
     Args:
         embedding_size: Width of each concept-state embedding. Defaults to 8.
