@@ -41,6 +41,7 @@ EARLY_STOPPING_PATIENCE = 12
 BATCH_SIZE = 128
 NOISE_STD = 0.1  # Additive Gaussian noise on RGB values in [0, 1], test images only.
 INTERVENTION_PROBABILITIES = [i / 10 for i in range(11)]
+BAND_SDS = 2  # Shaded band: mean ± 2 sample SD of the per-seed results (spread of runs).
 OUTPUT_DIR = "artifacts/warehouse_selectors/four_selectors"
 FIGURE_FILE = "warehouse-interventions.pdf"
 
@@ -372,9 +373,10 @@ def plot_figure(frame, example, dataset, noisy_image, path):
         panel_title(box[0] - .065, box[1] + box[3] + .04, letter, title)
         ax = fig.add_axes(box)
         for name in VARIANTS:
-            stats = frame[frame["model_id"] == name].groupby("p_int")[metric].agg(["mean", "sem"])
-            mean, ci = stats["mean"] * scale, stats["sem"].fillna(0) * 1.96 * scale
-            ax.fill_between(stats.index, mean - ci, mean + ci, color=STYLES[name]["color"],
+            stats = frame[frame["model_id"] == name].groupby("p_int")[metric].agg(["mean", "std"])
+            # One row per seed: std is the sample SD (n - 1) across runs; 0 with one seed.
+            mean, half = stats["mean"] * scale, BAND_SDS * stats["std"].fillna(0) * scale
+            ax.fill_between(stats.index, mean - half, mean + half, color=STYLES[name]["color"],
                             alpha=.10, linewidth=0)
             ax.plot(stats.index, mean, markersize=5.5, label=DISPLAY_NAMES[name],
                     zorder=4 if name == "Sym-CBM-Logic" else 3, **STYLES[name])
